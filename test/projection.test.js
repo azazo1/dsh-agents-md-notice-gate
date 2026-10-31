@@ -3,6 +3,7 @@ import test from 'node:test';
 import { REQUEST_MARKER } from '../lib/confirmation.js';
 import {
   collectSectionsIntoSnapshot,
+  createRootTracker,
   deletionPatch,
   instructionSections,
   projectInstructionDiff,
@@ -232,6 +233,102 @@ test('同一批里的更新和删除分别投影', () => {
   assert.equal(diffText.includes('-子规则'), false);
   assert.equal(snapshots.get('AGENTS.md'), '新根规则\n');
   assert.equal(snapshots.has('pkg/AGENTS.md'), false);
+});
+
+// 复现: 从项目 A 的根切到项目 B 的根, 上游 baseline identity 不变,
+// 拿 B 的同名路径去探测, 把 "B 没有这个文件" 报成 removed.
+function sessionBaseline(relativeRoot, text, changes) {
+  return {
+    id: 'baseline-root',
+    source: {
+      kind: 'agent-instructions',
+      form: 'instructions',
+      baseline: true,
+      baselineIdentity: JSON.stringify({ projectRoot: relativeRoot }),
+      changes,
+    },
+    content: [{ type: 'text', text }],
+  };
+}
+
+const PROJECT_SCOPE = '.\0AGENTS.md';
+const GLOBAL_PATH = '~/.dsh/AGENTS.md';
+const GLOBAL_SCOPE = 'user-global\0AGENTS.md';
+
+test('跨项目切换 cwd: 同名文件不报删除, 也不和别的项目的文件做 diff', () => {
+  const snapshots = new Map();
+  const tracker = createRootTracker();
+  // 会话从项目 a 开始, 只有用户级 AGENTS.md.
+  projectInstructionDiff(
+    sessionBaseline('', `<system-reminder>\nInstructions from: ${GLOBAL_PATH}\n\n全局规则\n</system-reminder>`, [
+      { action: 'set', scope: GLOBAL_SCOPE, path: GLOBAL_PATH, digest: 'g' },
+    ]),
+    snapshots, tracker, '/w/a',
+  );
+
+  // 切到项目 b: b 的 AGENTS.md 被当作新增.
+  const entered = projectInstructionDiff(
+    changeMessage('b 的规则\n', 'AGENTS.md', [{ action: 'set', scope: PROJECT_SCOPE, path: 'AGENTS.md', digest: 'b' }]),
+    snapshots, tracker, '/w/b',
+  ).content[0].text;
+  assert.equal(entered.includes('+b 的规则'), true);
+  assert.equal(entered.includes('<note>'), false);
+
+  // 切到项目 c, c 也有 AGENTS.md: 上游报 replace, 实际是另一份文件.
+  const replaced = projectInstructionDiff(
+    changeMessage('c 的规则\n', 'AGENTS.md', [{ action: 'replace', scope: PROJECT_SCOPE, path: 'AGENTS.md', digest: 'c' }]),
+    snapshots, tracker, '/w/c',
+  ).content[0].text;
+  assert.equal(replaced.includes('<note>'), true);
+  assert.equal(replaced.includes('+c 的规则'), true);
+  assert.equal(replaced.includes('-b 的规则'), false);
+
+  // 切回项目 a, a 没有 AGENTS.md: 上游报 removed, 实际是不再适用.
+  const left = projectInstructionDiff(
+    removeMessage('AGENTS.md', [{ action: 'remove', scope: PROJECT_SCOPE, path: 'AGENTS.md' }]),
+    snapshots, tracker, '/w/a',
+  ).content[0].text;
+  assert.equal(left.includes(deletionPatch('AGENTS.md')), false);
+  assert.equal(left.includes('+++ /dev/null'), false);
+  assert.equal(left.includes('<note>'), true);
+  assert.equal(left.includes(REQUEST_MARKER), true);
+  assert.equal(snapshots.has('AGENTS.md'), false);
+});
+
+test('同一项目内真实删除仍是删除, 用户级文件也不受 cwd 影响', () => {
+  const snapshots = new Map();
+  const tracker = createRootTracker();
+  projectInstructionDiff(
+    sessionBaseline('', [
+      '<system-reminder>',
+      `Instructions from: ${GLOBAL_PATH}`,
+      '',
+      '全局规则\n',
+      'Instructions from: AGENTS.md',
+      '',
+      '项目规则\n</system-reminder>',
+    ].join('\n'), [
+      { action: 'set', scope: GLOBAL_SCOPE, path: GLOBAL_PATH, digest: 'g' },
+      { action: 'set', scope: PROJECT_SCOPE, path: 'AGENTS.md', digest: 'p' },
+    ]),
+    snapshots, tracker, '/w/a',
+  );
+
+  // 用户级文件在别的项目里修改, 仍是同一份文件的增量 diff.
+  const globalChange = projectInstructionDiff(
+    changeMessage('全局规则\n新规则\n', GLOBAL_PATH, [{ action: 'replace', scope: GLOBAL_SCOPE, path: GLOBAL_PATH, digest: 'g2' }]),
+    snapshots, tracker, '/w/b',
+  ).content[0].text;
+  assert.equal(globalChange.includes('<note>'), false);
+  assert.equal(globalChange.includes('+全局规则'), false);
+
+  // 回到项目 a 后删除 a 的 AGENTS.md: root 没变, 照常报删除.
+  const removed = projectInstructionDiff(
+    removeMessage('AGENTS.md', [{ action: 'remove', scope: PROJECT_SCOPE, path: 'AGENTS.md' }]),
+    snapshots, tracker, '/w/a',
+  ).content[0].text;
+  assert.equal(removed.includes(deletionPatch('AGENTS.md')), true);
+  assert.equal(removed.includes('<note>'), false);
 });
 
 test('正文没有变化时仍注入 path, 不把路径只藏在空 diff 里', () => {
