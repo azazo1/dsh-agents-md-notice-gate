@@ -3,6 +3,13 @@
   "version": "0.1.6",
   "description": "AGENTS workspace-instruction change notice gate: block tool calls until the model emits a two-line [[ACK-AGENTS]] confirmation, and point out the exact format error when it does not.",
   "type": "module",
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1"
+  },
   "main": "./lib/index.js",
   "exports": {
     ".": "./lib/index.js",

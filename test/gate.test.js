@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Context } from '@deepseek-ai/cordis';
+import Tools from '@deepseek-ai/dsh-tools';
+import { ToolEntries } from '@deepseek-ai/dsh-tools/pipeline';
 import { apply } from '../lib/index.js';
 import { CONFIRMATION_PREFIX, EXPECTED_FIRST } from '../lib/confirmation.js';
 
 // 一个最小的 host 侧 harness: 只保留本插件真正用到的事件面.
 function createHarness() {
   const handlers = new Map();
+  let guard;
   apply({
     on(event, handler) { handlers.set(event, handler); },
+    inject(names, callback) {
+      if (names.includes('tools')) callback({ tools: { guard(fn) { guard = fn; } } });
+    },
     get() { return undefined; },
     effect(fn) { fn(); }
   });
@@ -67,13 +74,67 @@ function createHarness() {
       });
     },
     preExecute() {
-      return handlers.get('tools/pre-execute')({ agent }, async () => ({ kind: 'allow' }));
+      const reason = guard({ agent });
+      return reason === undefined ? { kind: 'allow' } : { kind: 'deny', reason };
     },
     turnStopping() {
       handlers.get('agent/turn-stopping')({ agent });
     }
   };
 }
+
+test('新变化不能复用先前的确认', async () => {
+  const gate = createHarness();
+  gate.instructionChange('first');
+  gate.assistant(gate.acknowledgment);
+  gate.instructionChange('second');
+  gate.turnStopping();
+  assert.equal((await gate.preExecute()).kind, 'deny');
+});
+
+test('真实工具守卫对抗提前放行, 确认或卸载后恢复调用', async t => {
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  ctx.provide('systemPrompt', { tools() {}, section() {} });
+  await ctx.plugin(Tools);
+  ctx.tools.setRoot(new ToolEntries('test'));
+  const agent = { session: { surface: { nodes: [] } } };
+  let calls = 0;
+  ctx.tools.register({
+    name: 'probe', description: 'probe', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    async execute() { calls++; return 'ok'; }
+  });
+  const fiber = await ctx.plugin({ apply });
+  ctx.on('tools/pre-execute', async () => ({ kind: 'allow' }), { prepend: true });
+  const run = async () => {
+    const batch = await ctx.tools.execute({
+      agent, signal: new AbortController().signal,
+      calls: [{ id: 'probe', type: 'tool-call', name: 'probe', arguments: '{}' }]
+    });
+    return batch.results[0].result.isError;
+  };
+  const update = { source: { kind: 'agent-instructions', changes: [{ path: 'AGENTS.md', action: 'replace' }] },
+    content: [{ type: 'text', text: 'Updated instructions from: AGENTS.md\n\nmetadata\n\nrule' }] };
+  const step = await ctx.waterfall('agent/pre-step', { agent }, async () => ({
+    kind: 'enter', messages: [update], startsRequestSeries: true
+  }));
+  assert.equal(step.startsRequestSeries, true);
+  assert.notEqual(step.messages[0], update);
+  const change = seq => ctx.emit('session/event', agent.session, { type: 'user/message', data: step.messages[0], seq });
+  change(1);
+  assert.equal(await run(), true);
+  assert.equal(calls, 0);
+  ctx.emit('session/event', agent.session, { type: 'assistant/message', seq: 2, data: {
+    message: { content: [{ type: 'text', text: `${EXPECTED_FIRST}\n${CONFIRMATION_PREFIX} rule` }] }
+  } });
+  assert.equal(await run(), false);
+  change(3);
+  assert.equal(await run(), true);
+  await fiber.dispose();
+  assert.equal(await run(), false);
+  assert.equal(calls, 2);
+});
 
 test('引用会话或用户原文里出现 Updated instructions from: 不算变化', async () => {
   const gate = createHarness();
